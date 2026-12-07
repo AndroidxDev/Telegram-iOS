@@ -63,6 +63,29 @@ jobs:
               json.dump(data, open(p, "w"), indent=4)
           ' "$INSTALLED_XCODE"
 
+      - name: Free disk space
+        run: |
+          df -h /
+          ACTIVE_DEV=$(xcode-select -p)
+          KEEP_XCODE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${ACTIVE_DEV%/Contents/Developer}")
+          echo "Оставляем Xcode: $KEEP_XCODE"
+
+          for app in /Applications/Xcode*.app; do
+            REAL_APP=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")
+            if [ "$REAL_APP" != "$KEEP_XCODE" ]; then
+              sudo rm -rf "$app"
+            fi
+          done
+
+          sudo rm -rf \
+            /Users/runner/Library/Android \
+            /usr/local/lib/android \
+            /usr/local/share/dotnet \
+            /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
+            ~/Library/Caches/Homebrew || true
+          xcrun simctl delete all || true
+          df -h /
+
       - name: Move source to canonical directory
         run: |
           sudo mkdir -p /Users/Shared/telegram-ios
@@ -84,7 +107,7 @@ jobs:
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
-          # Отключаем удаление скачанного Bazel при несовпадении устаревшего SHA256
+          # 1. Отключаем удаление Bazel при несовпадении SHA256
           python3 -c '
           import pathlib, re
           p = pathlib.Path("build-system/Make/BazelLocation.py")
@@ -106,14 +129,58 @@ jobs:
                   if window > 0:
                       window -= 1
           if patched == 0:
-              print("WARNING: remove/unlink не найден рядом с SHA256")
-              raise SystemExit(1)
+              raise SystemExit("WARNING: remove/unlink не найден рядом с SHA256")
           p.write_text("".join(out))
           print(f"Patched {patched} occurrence(s) in {p}")
           '
 
+          # 2. Продлеваем истёкшие .mobileprovision в fake-codesigning до 2036 года
+          python3 -c '
+          import pathlib, plistlib, datetime, subprocess
+
+          subprocess.run([
+              "openssl", "req", "-x509", "-newkey", "rsa:2048",
+              "-keyout", "/tmp/fake_mp.key", "-out", "/tmp/fake_mp.crt",
+              "-days", "3650", "-nodes", "-subj", "/CN=FakeProvisioning"
+          ], check=True, stderr=subprocess.DEVNULL)
+
+          profiles = sorted(pathlib.Path("build-system/fake-codesigning").rglob("*.mobileprovision"))
+          assert profiles, "Не найдены .mobileprovision в build-system/fake-codesigning"
+
+          for mp in profiles:
+              raw = mp.read_bytes()
+              start = raw.find(b"<?xml")
+              if start == -1:
+                  start = raw.find(b"<plist")
+              end = raw.find(b"</plist>")
+              if start == -1 or end == -1:
+                  raise RuntimeError(f"Не найден XML plist внутри {mp}")
+              data = plistlib.loads(raw[start:end + len(b"</plist>")])
+              old_exp = data.get("ExpirationDate")
+              data["ExpirationDate"] = datetime.datetime(2036, 1, 1, 0, 0, 0)
+              tmp_plist = pathlib.Path("/tmp/mp.plist")
+              tmp_plist.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
+
+              subprocess.run([
+                  "openssl", "smime", "-sign", "-binary",
+                  "-in", str(tmp_plist), "-out", str(mp),
+                  "-signer", "/tmp/fake_mp.crt", "-inkey", "/tmp/fake_mp.key",
+                  "-outform", "DER", "-nodetach"
+              ], check=True)
+
+              decoded = subprocess.check_output(["security", "cms", "-D", "-i", str(mp)])
+              verified = plistlib.loads(decoded).get("ExpirationDate")
+              print(f"Patched {mp.name}: {old_exp} -> {verified}")
+          '
+
           if [ -f build-system/Make/ImportCertificates.py ]; then
             python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          fi
+
+          DISABLE_EXT_FLAG=""
+          if python3 build-system/Make/Make.py build --help 2>&1 | grep -q -- "--disableExtensions"; then
+            DISABLE_EXT_FLAG="--disableExtensions"
+            echo "Включён флаг --disableExtensions"
           fi
 
           python3 -u build-system/Make/Make.py \
@@ -122,7 +189,8 @@ jobs:
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath="build-system/fake-codesigning" \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER"
+            --buildNumber="$BUILD_NUMBER" \
+            $DISABLE_EXT_FLAG
 
           OUTPUT_PATH="$GITHUB_WORKSPACE/artifacts"
           mkdir -p "$OUTPUT_PATH"
