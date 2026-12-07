@@ -171,6 +171,23 @@ jobs:
           mkdir -p "$HOME/bazel-cache"
           printf '\nbuild --host_macos_minimum_os=15.0\nbuild --macos_minimum_os=15.0\nbuild --disk_cache=%s\n' "$HOME/bazel-cache" >> .bazelrc
 
+          # 4. Убираем вызовы UIView.reservedRegions из iOS 27.1 SDK (нет в Xcode 26.3)
+          python3 -c '
+          import pathlib
+          for rel in (
+              "submodules/Display/Source/ReservedArea.swift",
+              "submodules/Display/Source/WindowContent.swift",
+          ):
+              p = pathlib.Path(rel)
+              lines = p.read_text().splitlines(keepends=True)
+              new_lines = [
+                  ("// " + l if "reservedRegions(" in l else l)
+                  for l in lines
+              ]
+              p.write_text("".join(new_lines))
+              print(f"Patched {rel}")
+          '
+
           if [ -f build-system/Make/ImportCertificates.py ]; then
             python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           fi
