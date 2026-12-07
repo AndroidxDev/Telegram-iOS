@@ -16,8 +16,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 1
+
+      - name: Init submodules
+        run: |
+          git submodule init
+          git config submodule.submodules/TgVoipWebrtc/tgcalls.url https://github.com/TelegramMessenger/tgcalls.git
+          git -c protocol.version=2 submodule update --init --force --recursive --depth=1
 
       - name: Set active Xcode path
         run: |
@@ -28,9 +33,21 @@ jobs:
           if [ -d "$TARGET_XCODE" ]; then
             sudo xcode-select -s "$TARGET_XCODE"
           else
-            echo "Xcode ${XCODE_VERSION} не найден, используем системный по умолчанию:"
+            echo "Xcode ${XCODE_VERSION} не найден, используем установленный по умолчанию:"
             xcodebuild -version
           fi
+
+          INSTALLED_XCODE=$(xcodebuild -version | awk '/Xcode/ {print $2}')
+          python3 -c '
+          import json, sys
+          p = "versions.json"
+          data = json.load(open(p))
+          cur = data.get("xcode")
+          if cur != sys.argv[1]:
+              print(f"Patching versions.json xcode: {cur} -> {sys.argv[1]}")
+              data["xcode"] = sys.argv[1]
+              json.dump(data, open(p, "w"), indent=4)
+          ' "$INSTALLED_XCODE"
 
       - name: Move source to canonical directory
         run: |
@@ -53,8 +70,34 @@ jobs:
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
-          # Если Make.py ругнётся на несовпадение Xcode с versions.json,
-          # раскомментируй флаг --overrideXcodeVersion ниже (или обнови xcode в versions.json)
+          # Предзагрузка официального Bazel под архитектуру раннера и фикс SHA256
+          ARCH=$(uname -m)
+          BAZEL_VER=$(python3 -c 'import json; print(json.load(open("versions.json")).get("bazel", "9.2.0"))')
+          BAZEL_BIN="build-input/bazel-${BAZEL_VER}-darwin-${ARCH}"
+          mkdir -p build-input
+
+          curl -fsSL "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VER}/bazel-${BAZEL_VER}-darwin-${ARCH}" -o "$BAZEL_BIN"
+          chmod +x "$BAZEL_BIN"
+
+          EXPECTED_SHA=$(curl -fsSL "https://github.com/bazelbuild/bazel/releases/download/${BAZEL_VER}/bazel-${BAZEL_VER}-darwin-${ARCH}.sha256" | awk '{print $1}')
+          ACTUAL_SHA=$(shasum -a 256 "$BAZEL_BIN" | awk '{print $1}')
+          if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+            echo "Официальный SHA256 Bazel не совпал: $ACTUAL_SHA != $EXPECTED_SHA"
+            exit 1
+          fi
+
+          python3 -c '
+          import sys, pathlib
+          new_sha = sys.argv[1]
+          old_sha = "dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6"
+          for p in [pathlib.Path("versions.json"), *pathlib.Path("build-system/Make").glob("*")]:
+              if p.is_file():
+                  txt = p.read_text(errors="ignore")
+                  if old_sha in txt:
+                      p.write_text(txt.replace(old_sha, new_sha))
+                      print(f"Updated Bazel SHA256 in {p} -> {new_sha}")
+          ' "$ACTUAL_SHA"
+
           if [ -f build-system/Make/ImportCertificates.py ]; then
             python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           fi
@@ -66,7 +109,6 @@ jobs:
             --codesigningInformationPath="build-system/fake-codesigning" \
             --configuration=release_arm64 \
             --buildNumber="$BUILD_NUMBER"
-            # --overrideXcodeVersion
 
           OUTPUT_PATH="$GITHUB_WORKSPACE/artifacts"
           mkdir -p "$OUTPUT_PATH"
