@@ -66,24 +66,10 @@ jobs:
       - name: Free disk space
         run: |
           df -h /
-          ACTIVE_DEV=$(xcode-select -p)
-          KEEP_XCODE=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${ACTIVE_DEV%/Contents/Developer}")
-          echo "Оставляем Xcode: $KEEP_XCODE"
-
-          for app in /Applications/Xcode*.app; do
-            REAL_APP=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")
-            if [ "$REAL_APP" != "$KEEP_XCODE" ]; then
-              sudo rm -rf "$app"
-            fi
+          for app in /Applications/Xcode_16*.app; do
+            [ -e "$app" ] && sudo rm -rf "$app" &
           done
-
-          sudo rm -rf \
-            /Users/runner/Library/Android \
-            /usr/local/lib/android \
-            /usr/local/share/dotnet \
-            /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
-            ~/Library/Caches/Homebrew || true
-          xcrun simctl delete all || true
+          wait
           df -h /
 
       - name: Move source to canonical directory
@@ -92,6 +78,14 @@ jobs:
           sudo chown -R "$(whoami)" /Users/Shared/telegram-ios
           shopt -s dotglob
           mv "$GITHUB_WORKSPACE"/* /Users/Shared/telegram-ios/
+
+      - name: Restore Bazel disk cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build Telegram IPA
         run: |
@@ -173,6 +167,10 @@ jobs:
               print(f"Patched {mp.name}: {old_exp} -> {verified}")
           '
 
+          # 3. Фиксируем таргет macOS 15.0 для хост-инструментов (SwiftTL) и включаем кэш Bazel
+          mkdir -p "$HOME/bazel-cache"
+          printf '\nbuild --host_macos_minimum_os=15.0\nbuild --macos_minimum_os=15.0\nbuild --disk_cache=%s\n' "$HOME/bazel-cache" >> .bazelrc
+
           if [ -f build-system/Make/ImportCertificates.py ]; then
             python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
           fi
@@ -201,6 +199,14 @@ jobs:
             exit 1
           fi
           cp "$IPA_PATH" "$OUTPUT_PATH/Telegram.ipa"
+
+      - name: Save Bazel disk cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
