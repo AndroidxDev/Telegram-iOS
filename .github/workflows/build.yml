@@ -28,14 +28,28 @@ jobs:
         run: |
           ls -d /Applications/Xcode*.app || true
           XCODE_VERSION=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
-          TARGET_XCODE="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          TARGET_XCODE="/Applications/Xcode_${XCODE_VERSION}.app"
 
-          if [ -d "$TARGET_XCODE" ]; then
-            sudo xcode-select -s "$TARGET_XCODE"
-          else
-            echo "Xcode ${XCODE_VERSION} не найден, используем установленный по умолчанию:"
-            xcodebuild -version
+          if [ ! -d "$TARGET_XCODE" ]; then
+            TARGET_XCODE=$(python3 -c '
+          import glob, re
+          cands = []
+          for p in glob.glob("/Applications/Xcode_*.app"):
+              m = re.search(r"Xcode_(\d+(?:\.\d+)*)\.app$", p)
+              if m:
+                  cands.append((tuple(int(x) for x in m.group(1).split(".")), p))
+          print(max(cands)[1] if cands else "")
+          ')
           fi
+
+          if [ -z "$TARGET_XCODE" ] || [ ! -d "$TARGET_XCODE" ]; then
+            echo "Подходящий Xcode не найден"
+            exit 1
+          fi
+
+          echo "Выбран Xcode: $TARGET_XCODE"
+          sudo xcode-select -s "$TARGET_XCODE/Contents/Developer"
+          xcodebuild -version
 
           INSTALLED_XCODE=$(xcodebuild -version | awk '/Xcode/ {print $2}')
           python3 -c '
@@ -70,8 +84,7 @@ jobs:
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
-          # Даём BazelLocation.py самому скачать бинарник по своему URL,
-          # но отключаем удаление файла при несовпадении устаревшего SHA256
+          # Отключаем удаление скачанного Bazel при несовпадении устаревшего SHA256
           python3 -c '
           import pathlib, re
           p = pathlib.Path("build-system/Make/BazelLocation.py")
@@ -93,10 +106,7 @@ jobs:
                   if window > 0:
                       window -= 1
           if patched == 0:
-              print("WARNING: remove/unlink не найден рядом с SHA256. Совпадения в файле:")
-              for i, line in enumerate(lines):
-                  if any(k in line for k in ("SHA256", "sha256", "remove", "unlink", "http")):
-                      print(f"{i+1}: {line}", end="")
+              print("WARNING: remove/unlink не найден рядом с SHA256")
               raise SystemExit(1)
           p.write_text("".join(out))
           print(f"Patched {patched} occurrence(s) in {p}")
