@@ -198,14 +198,33 @@ jobs:
             echo "Включён флаг --disableExtensions"
           fi
 
-          python3 -u build-system/Make/Make.py \
-            --bazelUserRoot="$BAZEL_USER_ROOT" \
-            build \
-            --configurationPath="build-system/appstore-configuration.json" \
-            --codesigningInformationPath="build-system/fake-codesigning" \
-            --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER" \
-            $DISABLE_EXT_FLAG
+          # 5. Запуск сборки с ретраем при сетевых/DNS-сбоях Bazel
+          BUILD_OK=0
+          for ATTEMPT in 1 2 3; do
+            echo "=== Bazel build attempt $ATTEMPT/3 ==="
+            if python3 -u build-system/Make/Make.py \
+              --bazelUserRoot="$BAZEL_USER_ROOT" \
+              build \
+              --configurationPath="build-system/appstore-configuration.json" \
+              --codesigningInformationPath="build-system/fake-codesigning" \
+              --configuration=release_arm64 \
+              --buildNumber="$BUILD_NUMBER" \
+              $DISABLE_EXT_FLAG; then
+              BUILD_OK=1
+              break
+            fi
+            echo "Попытка $ATTEMPT упала. Сбрасываем DNS и Bazel-сервер перед повтором..."
+            sudo dscacheutil -flushcache || true
+            sudo killall -HUP mDNSResponder || true
+            BAZEL_BIN=$(find build-input -maxdepth 1 -name "bazel-*" -type f -print -quit)
+            [ -n "$BAZEL_BIN" ] && "$BAZEL_BIN" --output_user_root="$BAZEL_USER_ROOT" shutdown || true
+            sleep 10
+          done
+
+          if [ "$BUILD_OK" -ne 1 ]; then
+            echo "Сборка не удалась после 3 попыток"
+            exit 1
+          fi
 
           OUTPUT_PATH="$GITHUB_WORKSPACE/artifacts"
           mkdir -p "$OUTPUT_PATH"
