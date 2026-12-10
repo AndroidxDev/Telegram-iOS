@@ -49,6 +49,11 @@ jobs:
 
           echo "Выбран Xcode: $TARGET_XCODE"
           sudo xcode-select -s "$TARGET_XCODE/Contents/Developer"
+          if [ "$TARGET_XCODE" != "/Applications/Xcode.app" ]; then
+            sudo rm -rf /Applications/Xcode.app
+            sudo ln -s "$TARGET_XCODE" /Applications/Xcode.app
+          fi
+          ls -la /Applications/Xcode.app
           xcodebuild -version
 
           INSTALLED_XCODE=$(xcodebuild -version | awk '/Xcode/ {print $2}')
